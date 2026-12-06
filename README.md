@@ -8,9 +8,13 @@ Part 2 (Fractional Knapsack, greedy strategies) is not included yet.
 
 ## Build
 
-    g++ -O2 -std=c++17 -o knapsack main.cpp
+    g++ -O2 -std=c++17 -o knapsack main.cpp knapsack_support.cpp dfs_rec.cpp dfs_iter.cpp bfs.cpp dp_top_down.cpp dp_bottom_up.cpp
 
-add `-Wall -Wextra` if you want the warnings (compiles clean with both).
+Each algorithm lives in its own source file. `knapsack_algorithms.h` declares the
+solver functions, while `knapsack_types.h` contains the shared input, run, and
+result types. `knapsack_support.cpp` provides shared memory and size-formatting
+helpers. The interactive menu still lets you run one selected method or
+compare all five. Add `-Wall -Wextra` if you want compiler warnings.
 
 ## Run
 

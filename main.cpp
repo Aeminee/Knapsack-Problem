@@ -1,35 +1,28 @@
 
-
 #include <algorithm>
 #include <chrono>
 #include <cctype>
-#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <iterator>
 #include <limits>
-#include <queue>
 #include <random>
-#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <vector>
 #include <filesystem>
 
 #ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
 #include <io.h>
-#include <windows.h>
 #else
 #include <unistd.h>
 #endif
 
+#include "knapsack_algorithms.h"
+
 using namespace std;
-typedef long long ll;
 namespace fs = std::filesystem;
 
 static bool g_color = false;
@@ -60,45 +53,9 @@ static string fmtTime(double us) {
     else                     snprintf(buf, sizeof buf, "%.2f s", us / 1000000.0);
     return buf;
 }
-static string fmtBytes(size_t b) {
-    char buf[64];
-    if (b < 1024)                 snprintf(buf, sizeof buf, "%zu B", b);
-    else if (b < 1048576)         snprintf(buf, sizeof buf, "%.1f KB", b / 1024.0);
-    else if (b < 1073741824ULL)   snprintf(buf, sizeof buf, "%.1f MB", b / 1048576.0);
-    else                          snprintf(buf, sizeof buf, "%.2f GB", b / 1073741824.0);
-    return buf;
-}
 static string fmtNum(ll v) {
     char buf[32]; snprintf(buf, sizeof buf, "%lld", v); return buf;
 }
-
-static size_t memAvailable() {
-#ifdef _WIN32
-    MEMORYSTATUSEX status;
-    status.dwLength = sizeof(status);
-    if (GlobalMemoryStatusEx(&status)) return (size_t)status.ullAvailPhys;
-    return 0;
-#else
-    ifstream f("/proc/meminfo");
-    string line;
-    while (getline(f, line)) {
-        if (line.rfind("MemAvailable:", 0) == 0) {
-            ll kb = 0;
-            sscanf(line.c_str(), "MemAvailable: %lld", &kb);
-            return (size_t)kb * 1024;
-        }
-    }
-    return 0;
-#endif
-}
-
-struct Item { ll value, weight; };
-
-struct Instance {
-    string name;
-    ll W = 0;
-    vector<Item> items;
-};
 
 static ll itemsWeight(const Instance& a, const vector<int>& sel) {
     ll w = 0; for (int i : sel) w += a.items[i].weight; return w;
@@ -522,42 +479,6 @@ static bool appendInputPath(const fs::path& inputPath, bool swapOrder,
     return true;
 }
 
-struct Run {
-    chrono::steady_clock::time_point t0, deadline, lastTick;
-    bool progress = false;
-    bool timedOut = false;
-    ll maxStack = 0;
-    ll maxQueue = 0;
-
-    bool tick() {
-        auto now = chrono::steady_clock::now();
-        if (progress && now - lastTick > chrono::milliseconds(150)) {
-            lastTick = now;
-            double s = chrono::duration<double>(now - t0).count();
-            fprintf(stderr, "\r  running... %.1f s ", s);
-        }
-        if (now >= deadline) { timedOut = true; return true; }
-        return false;
-    }
-    double elapsedUs() const {
-        return chrono::duration<double, micro>(chrono::steady_clock::now() - t0).count();
-    }
-};
-
-enum Status { ST_OK, ST_TIMEOUT, ST_OOM, ST_SKIPPED, ST_ERROR };
-
-struct Result {
-    string algo;
-    Status status = ST_OK;
-    ll value = 0;
-    vector<int> items;
-    double avgUs = 0;
-    int runs = 0;
-    ll nodes = 0;
-    size_t memBytes = 0;
-    string note;
-};
-
 static string statusStr(Status s) {
     switch (s) {
         case ST_OK:      return "OK";
@@ -577,252 +498,6 @@ static string paintStatus(Status s) {
     }
 }
 
-static void dfsRec(const vector<Item>& it, int i, ll cap, ll cur,
-                   vector<int>& curItems, ll& best, vector<int>& bestItems,
-                   Run& run, ll& nodes) {
-    if (run.timedOut) return;
-    if ((++nodes & 0xFFFF) == 0 && run.tick()) return;
-    if (i == (int)it.size()) {
-        if (cur > best) { best = cur; bestItems = curItems; }
-        return;
-    }
-    dfsRec(it, i + 1, cap, cur, curItems, best, bestItems, run, nodes);
-    if (it[i].weight <= cap) {
-        curItems.push_back(i);
-        dfsRec(it, i + 1, cap - it[i].weight, cur + it[i].value, curItems, best, bestItems, run, nodes);
-        curItems.pop_back();
-    }
-}
-
-static Result knapsackDfsRec(const Instance& inst, Run& run) {
-    Result r; r.algo = "dfs-rec";
-    ll best = -1, nodes = 0;
-    vector<int> curItems, bestItems;
-    dfsRec(inst.items, 0, inst.W, 0, curItems, best, bestItems, run, nodes);
-    r.nodes = nodes;
-    if (run.timedOut) { r.status = ST_TIMEOUT; return r; }
-    r.value = best;
-    r.items = bestItems;
-    r.memBytes = (inst.items.size() + 2) * 96;
-    return r;
-}
-
-struct DfsFrame {
-    int i;
-    ll cap, val;
-    vector<int> taken;
-};
-
-static Result knapsackDfsIter(const Instance& inst, Run& run) {
-    Result r; r.algo = "dfs-iter";
-    vector<DfsFrame> st;
-    st.push_back({0, inst.W, 0, vector<int>()});
-    ll best = -1, nodes = 0;
-    vector<int> bestItems;
-    size_t maxStack = 1;
-
-    while (!st.empty()) {
-        DfsFrame f = st.back();
-        st.pop_back();
-        if ((++nodes & 0xFFFF) == 0 && run.tick()) {
-            r.status = ST_TIMEOUT;
-            r.nodes = nodes;
-            return r;
-        }
-        if (f.i == (int)inst.items.size()) {
-            if (f.val > best) { best = f.val; bestItems = f.taken; }
-            continue;
-        }
-        const Item& it = inst.items[f.i];
-        st.push_back({f.i + 1, f.cap, f.val, f.taken});
-        if (it.weight <= f.cap) {
-            st.push_back({f.i + 1, f.cap - it.weight, f.val + it.value, f.taken});
-            st.back().taken.push_back((int)f.i);
-        }
-        if (st.size() > maxStack) maxStack = st.size();
-    }
-    r.value = best;
-    r.items = bestItems;
-    r.nodes = nodes;
-    run.maxStack = (ll)maxStack;
-    r.memBytes = maxStack * (sizeof(DfsFrame) + 8 * inst.items.size());
-    return r;
-}
-
-struct BfsState {
-    int i;
-    ll cap, val;
-    vector<int> taken;
-};
-
-static Result knapsackBfs(const Instance& inst, Run& run) {
-    Result r; r.algo = "bfs";
-    queue<BfsState> q;
-    q.push({0, inst.W, 0, vector<int>()});
-    ll best = -1, nodes = 0;
-    vector<int> bestItems;
-    size_t maxQueue = 1;
-
-    size_t stateBytes = sizeof(BfsState) + 8 * inst.items.size();
-    size_t avail = memAvailable();
-    size_t qLimit = avail ? avail / stateBytes / 2 : (size_t)20000000;
-
-    while (!q.empty()) {
-        BfsState s = q.front();
-        q.pop();
-        if ((++nodes & 0xFFFF) == 0 && run.tick()) {
-            r.status = ST_TIMEOUT;
-            r.nodes = nodes;
-            return r;
-        }
-        if (s.i == (int)inst.items.size()) {
-            if (s.val > best) { best = s.val; bestItems = s.taken; }
-            continue;
-        }
-        const Item& it = inst.items[s.i];
-        q.push({s.i + 1, s.cap, s.val, s.taken});
-        if (it.weight <= s.cap) {
-            q.push({s.i + 1, s.cap - it.weight, s.val + it.value, s.taken});
-            q.back().taken.push_back((int)s.i);
-        }
-        if (q.size() > maxQueue) maxQueue = q.size();
-        if (q.size() > qLimit) {
-            r.status = ST_OOM;
-            r.note = "queue would need about " + fmtBytes(q.size() * stateBytes);
-            return r;
-        }
-    }
-    r.value = best;
-    r.items = bestItems;
-    r.nodes = nodes;
-    run.maxQueue = (ll)maxQueue;
-    r.memBytes = maxQueue * stateBytes;
-    return r;
-}
-
-static bool allocDpTable(size_t cells, ll init, vector<ll>& memo, string& why) {
-    if (cells == 0 || cells > SIZE_MAX / sizeof(ll)) { why = "n*W is too large"; return false; }
-    size_t need = cells * sizeof(ll);
-    size_t avail = memAvailable();
-    if (avail && need > avail / 4 * 3) { why = "table would need " + fmtBytes(need); return false; }
-    try { memo.assign(cells, init); }
-    catch (bad_alloc&) { why = "table would need " + fmtBytes(need); return false; }
-    return true;
-}
-
-static bool dpTableSize(size_t n, ll W, size_t& cells) {
-    if (W < 0 || W == numeric_limits<ll>::max() ||
-        (unsigned long long)W >= (unsigned long long)SIZE_MAX ||
-        n == SIZE_MAX)
-        return false;
-    size_t rows = n + 1;
-    size_t columns = (size_t)W + 1;
-    if (rows == 0 || columns == 0 || rows > SIZE_MAX / columns) return false;
-    cells = rows * columns;
-    return true;
-}
-
-static ll dpTop(const vector<Item>& it, vector<ll>& memo, int i, ll c, ll W,
-                Run& run, ll& nodes) {
-    ll& cell = memo[(size_t)i * (W + 1) + c];
-    if (cell >= 0) return cell;
-    if (run.timedOut) return 0;
-    if ((++nodes & 0xFFFF) == 0 && run.tick()) return 0;
-    ll res;
-    if (i == (int)it.size()) res = 0;
-    else {
-        res = dpTop(it, memo, i + 1, c, W, run, nodes);
-        if (it[i].weight <= c) {
-            ll take = it[i].value + dpTop(it, memo, i + 1, c - it[i].weight, W, run, nodes);
-            if (take > res) res = take;
-        }
-    }
-    cell = res;
-    return res;
-}
-
-static Result dpTopDown(const Instance& inst, Run& run) {
-    Result r; r.algo = "dp-top";
-    ll n = (ll)inst.items.size();
-    ll W = inst.W;
-    vector<ll> memo;
-    string why;
-    size_t cells = 0;
-    if (!dpTableSize((size_t)n, W, cells)) {
-        r.status = ST_OOM; r.note = "n*W is too large"; return r;
-    }
-    if (!allocDpTable(cells, -1, memo, why)) {
-        r.status = ST_OOM; r.note = why; return r;
-    }
-    ll nodes = 0;
-    ll best = dpTop(inst.items, memo, 0, W, W, run, nodes);
-    if (run.timedOut) { r.status = ST_TIMEOUT; r.nodes = nodes; return r; }
-
-    vector<int> sel;
-    ll c = W;
-    for (int i = 0; i < (int)n; i++) {
-        const Item& it = inst.items[i];
-        if (it.weight > c) continue;
-        ll skip = memo[(size_t)(i + 1) * (W + 1) + c];
-        ll take = it.value + memo[(size_t)(i + 1) * (W + 1) + (c - it.weight)];
-        if (take > skip) { sel.push_back(i); c -= it.weight; }
-    }
-    r.value = best;
-    r.items = sel;
-    r.nodes = nodes;
-    r.memBytes = memo.size() * sizeof(ll);
-    return r;
-}
-
-static Result dpBottomUp(const Instance& inst, Run& run) {
-    Result r; r.algo = "dp-bottom";
-    size_t n = inst.items.size();
-    size_t cells = 0;
-    if (!dpTableSize(n, inst.W, cells)) {
-        r.status = ST_OOM; r.note = "n*W is too large"; return r;
-    }
-    size_t rowLen = (size_t)inst.W + 1;
-    vector<ll> dp;
-    string why;
-    if (!allocDpTable(cells, 0, dp, why)) {
-        r.status = ST_OOM; r.note = why; return r;
-    }
-
-    ll nodes = 0;
-    bool aborted = false;
-    for (size_t i = 1; i <= n && !aborted; i++) {
-        const Item& it = inst.items[i - 1];
-        ll* cur  = &dp[i * rowLen];
-        ll* prev = &dp[(i - 1) * rowLen];
-        for (ll c = 0; c <= inst.W; c++) {
-            if ((++nodes & 0xFFFF) == 0 && run.tick()) { aborted = true; break; }
-            ll best = prev[c];
-            if (it.weight <= c) {
-                ll take = it.value + prev[c - it.weight];
-                if (take > best) best = take;
-            }
-            cur[c] = best;
-        }
-    }
-    if (aborted || run.timedOut) { r.status = ST_TIMEOUT; r.nodes = nodes; return r; }
-
-    vector<int> sel;
-    ll c = inst.W;
-    for (size_t i = n; i >= 1; i--) {
-        if (dp[i * rowLen + c] != dp[(i - 1) * rowLen + c]) {
-            sel.push_back((int)(i - 1));
-            c -= inst.items[i - 1].weight;
-        }
-    }
-    reverse(sel.begin(), sel.end());
-
-    r.value = dp[n * rowLen + inst.W];
-    r.items = sel;
-    r.nodes = nodes;
-    r.memBytes = dp.size() * sizeof(ll);
-    return r;
-}
-
 struct Config {
     double timeoutSec = 0.1;
     int repeats = 1;
@@ -831,6 +506,9 @@ struct Config {
     bool swapOrder = false;
     string csvPath = "results.csv";
 };
+
+enum AlgorithmId { DFS_REC, DFS_ITER, BFS, DP_TOP, DP_BOTTOM, ALGORITHM_COUNT };
+static const int ALGO_COUNT = ALGORITHM_COUNT;
 
 static const char* ALGO_IDS[]    = { "dfs-rec", "dfs-iter", "bfs", "dp-top", "dp-bottom" };
 static const char* ALGO_LONG[]   = { "recursive DFS (include/exclude each item)",
@@ -849,6 +527,18 @@ static bool verifyItems(const Instance& inst, const Result& r, string& why) {
     if (w > inst.W) { why = "items weigh " + to_string(w) + " > W=" + to_string(inst.W); return false; }
     if (v != r.value) { why = "items sum to " + to_string(v) + " but value is " + to_string(r.value); return false; }
     return true;
+}
+
+// Route a menu or batch selection to its separately compiled solver.
+static Result executeAlgorithm(AlgorithmId id, const Instance& inst, Run& run) {
+    switch (id) {
+        case DFS_REC:    return knapsackDfsRec(inst, run);
+        case DFS_ITER:   return knapsackDfsIter(inst, run);
+        case BFS:        return knapsackBfs(inst, run);
+        case DP_TOP:     return dpTopDown(inst, run);
+        case DP_BOTTOM:  return dpBottomUp(inst, run);
+        default:         return Result();
+    }
 }
 
 static Result runOne(int id, const Instance& inst, const Config& cfg) {
@@ -878,13 +568,7 @@ static Result runOne(int id, const Instance& inst, const Config& cfg) {
         run.timedOut = false;
         Result cur;
         try {
-            switch (id) {
-                case 0: cur = knapsackDfsRec(inst, run); break;
-                case 1: cur = knapsackDfsIter(inst, run); break;
-                case 2: cur = knapsackBfs(inst, run); break;
-                case 3: cur = dpTopDown(inst, run); break;
-                default: cur = dpBottomUp(inst, run); break;
-            }
+            cur = executeAlgorithm((AlgorithmId)id, inst, run);
         } catch (bad_alloc&) {
             cur.algo = ALGO_IDS[id];
             cur.status = ST_OOM;
@@ -1004,7 +688,7 @@ static void printComparison(const Instance& inst, const vector<Result>& res) {
 struct Row {
     string instance;
     ll n = 0, W = 0;
-    Result res[5];
+    Result res[ALGO_COUNT];
 };
 
 static bool ran(const Result& r) { return !r.algo.empty(); }
@@ -1024,7 +708,7 @@ static string csvField(const string& field) {
     return escaped + "\"";
 }
 
-static string resultCheck(const Result& result, int ref, const Result results[5]) {
+static string resultCheck(const Result& result, int ref, const Result results[ALGO_COUNT]) {
     if (result.status != ST_OK || ref < 0) return "";
     return result.value == results[ref].value ? "OK" : "MISMATCH";
 }
@@ -1035,7 +719,7 @@ static bool writeCsv(const vector<Row>& rows, const string& path) {
     out << "instance,n,W,algorithm,status,check,reference_value,value,items,runs,avg_time_us,nodes,mem_bytes,note\n";
     for (const Row& row : rows) {
         int ref = refIndex(vector<Result>(begin(row.res), end(row.res)));
-        for (int a = 0; a < 5; a++) {
+        for (int a = 0; a < ALGO_COUNT; a++) {
             if (!ran(row.res[a])) continue;
             const Result& r = row.res[a];
             out << csvField(row.instance) << "," << row.n << "," << row.W << "," << ALGO_IDS[a] << ",";
@@ -1059,7 +743,7 @@ static bool writeTextReport(const vector<Row>& rows, const string& path) {
     out << "instance\tn\tW\talgorithm\tstatus\tcheck\treference_value\tvalue\titems\truns\tavg_time_us\tnodes\tmem_bytes\tnote\n";
     for (const Row& row : rows) {
         int ref = refIndex(vector<Result>(begin(row.res), end(row.res)));
-        for (int a = 0; a < 5; a++) {
+        for (int a = 0; a < ALGO_COUNT; a++) {
             if (!ran(row.res[a])) continue;
             const Result& r = row.res[a];
             out << row.instance << '\t' << row.n << '\t' << row.W << '\t' << ALGO_IDS[a] << '\t'
@@ -1096,7 +780,7 @@ static void printSummary(const vector<Row>& rows, const Config& cfg) {
     printf("%s\n", string(60, '-').c_str());
 
     printf("largest instance solved (timeout %.3g s):\n", cfg.timeoutSec);
-    for (int a = 0; a < 5; a++) {
+    for (int a = 0; a < ALGO_COUNT; a++) {
         const Row* best = nullptr;
         for (const Row& row : rows)
             if (ran(row.res[a]) && row.res[a].status == ST_OK &&
@@ -1112,15 +796,15 @@ static void printSummary(const vector<Row>& rows, const Config& cfg) {
     int agree = 0, compared = 0;
     for (const Row& row : rows) {
         bool allRan = true;
-        for (int a = 0; a < 5; a++) if (!ran(row.res[a])) allRan = false;
+        for (int a = 0; a < ALGO_COUNT; a++) if (!ran(row.res[a])) allRan = false;
         if (!allRan) continue;
         int ref = refIndex(vector<Result>(begin(row.res), end(row.res)));
         if (ref < 0) continue;
         bool any = false;
-        for (int a = 0; a < 5; a++)
+        for (int a = 0; a < ALGO_COUNT; a++)
             if (a != ref && row.res[a].status == ST_OK) { compared++; any = true; }
         if (any && row.res[ref].status == ST_OK)
-            for (int a = 0; a < 5; a++)
+            for (int a = 0; a < ALGO_COUNT; a++)
                 if (a != ref && row.res[a].status == ST_OK && row.res[a].value == row.res[ref].value)
                     agree++;
     }
@@ -1213,7 +897,7 @@ static void runBatch(const vector<Instance>& list, const Config& cfg, vector<Row
         row.instance = inst.name;
         row.n = (ll)inst.items.size();
         row.W = inst.W;
-        for (int a = 0; a < 5; a++) {
+        for (int a = 0; a < ALGO_COUNT; a++) {
             row.res[a] = runOne(a, inst, cfg);
         }
         rows.push_back(row);
@@ -1245,7 +929,7 @@ static int selftest(int count) {
         ll W = rng() % 90;
         Instance inst = randomInstance(n, W, 100, rng());
         vector<Result> res;
-        for (int a = 0; a < 5; a++) res.push_back(runOne(a, inst, cfg));
+        for (int a = 0; a < ALGO_COUNT; a++) res.push_back(runOne(a, inst, cfg));
         if (res[4].status != ST_OK) {
             printf("  dp-bottom failed on n=%d W=%lld ?!\n", n, W);
             fails++;
@@ -1380,7 +1064,7 @@ static void menu(Config& cfg) {
         } else if (choice == 2) {
             if (current < 0) { printf("load an instance first\n"); continue; }
             printf("algorithms:\n");
-            for (int a = 0; a < 5; a++) printf("  %d) %s (%s)\n", a + 1, ALGO_IDS[a], ALGO_LONG[a]);
+            for (int a = 0; a < ALGO_COUNT; a++) printf("  %d) %s (%s)\n", a + 1, ALGO_IDS[a], ALGO_LONG[a]);
             printf("> ");
             int a;
             if (!(cin >> a)) { cin.clear(); cin.ignore(10000, '\n'); continue; }
@@ -1400,7 +1084,7 @@ static void menu(Config& cfg) {
             row.instance = loaded[current].name;
             row.n = (ll)loaded[current].items.size();
             row.W = loaded[current].W;
-            for (int a = 0; a < 5; a++) row.res[a] = runOne(a, loaded[current], cfg);
+            for (int a = 0; a < ALGO_COUNT; a++) row.res[a] = runOne(a, loaded[current], cfg);
             printComparison(loaded[current], vector<Result>(begin(row.res), end(row.res)));
             rows.push_back(row);
         } else if (choice == 4) {

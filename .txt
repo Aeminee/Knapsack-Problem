@@ -1,0 +1,7 @@
+instance	n	W	algorithm	status	check	reference_value	value	items	runs	avg_time_us	nodes	mem_bytes	note
+KB000001	10	2382	dp-bottom	OK	OK	3310	3310	0;2;4;7;9	1	95	23830	209704	
+KB000001	10	2382	dfs-rec	OK	OK	3310	3310	0;2;4;7;9	1	8	778	1152	
+KB000001	10	2382	dfs-iter	OK	OK	3310	3310	0;2;4;7;9	1	70	778	768	
+KB000001	10	2382	bfs	OK	OK	3310	3310	0;2;4;7;9	1	107	778	31872	
+KB000001	10	2382	dp-top	OK	OK	3310	3310	0;2;4;7;9	1	45	765	209704	
+KB000001	10	2382	dp-bottom	OK	OK	3310	3310	0;2;4;7;9	1	69	23830	209704	
