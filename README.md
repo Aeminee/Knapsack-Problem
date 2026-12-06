@@ -1,10 +1,8 @@
-# 0/1 Knapsack - Project Part I
+# 0/1 and Fractional Knapsack
 
-Five algorithms for the 0/1 Knapsack Problem, all returning the optimal value
-and the selected item indices, with a menu-driven terminal program for timing,
-comparison and CSV export.
-
-Part 2 (Fractional Knapsack, greedy strategies) is not included yet.
+Five exact algorithms for the 0/1 Knapsack Problem and three greedy strategies
+for the Fractional Knapsack Problem. The menu-driven terminal program supports
+timing, comparison, randomized checks, and CSV/TXT export.
 
 ## Build
 
@@ -36,7 +34,8 @@ stays clean. OK = green, TIMEOUT = yellow, OUT OF MEMORY / MISMATCH = red.
 For the supplied benchmark collection, pass its root folder. The program
 searches nested folders for matching `instances_*.csv` and `items_*.csv` files,
 joins them by `instance_id`, runs the five Part I algorithms, and writes both a
-CSV data table and a tab-separated TXT report:
+CSV data table and a tab-separated TXT report. It also runs the three fractional
+strategies and writes `fractional_<output-name>.csv` plus a matching TXT report:
 
     ./knapsack "C:/path/to/knapsack_dataset_students" -o results.csv
 
@@ -184,6 +183,17 @@ Notes you will likely be asked about:
   which is the DP weakness worth mentioning.
 - The timeout is checked every 65536 nodes/rows inside every algorithm, so
   a run never hangs; a timed-out run reports TIMEOUT with no value.
+
+## Fractional knapsack strategies
+
+- **fractional-value** sorts by profit/value descending.
+- **fractional-weight** sorts by weight ascending.
+- **fractional-ratio** sorts by profit/weight descending; this is the exact
+  greedy strategy for fractional knapsack.
+
+Each result reports the total value and every selected item as `index:fraction`.
+Fractional values and weights are reported with six decimal places. Fractional
+CSV and TXT files contain one row per strategy per instance.
 
 ## Files
 
