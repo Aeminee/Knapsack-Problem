@@ -2,13 +2,16 @@
 #include <algorithm>
 #include <chrono>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <iterator>
 #include <limits>
 #include <random>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -21,6 +24,7 @@
 #endif
 
 #include "knapsack_algorithms.h"
+#include "fractional_knapsack.h"
 
 using namespace std;
 namespace fs = std::filesystem;
@@ -529,6 +533,89 @@ static bool verifyItems(const Instance& inst, const Result& r, string& why) {
     return true;
 }
 
+static bool verifyFractionalSelections(const Instance& inst, const FractionalResult& r,
+                                       string& why) {
+    vector<bool> seen(inst.items.size(), false);
+    long double weight = 0;
+    long double value = 0;
+    for (const FractionalSelection& selection : r.selections) {
+        if (selection.itemIndex < 0 ||
+            selection.itemIndex >= (int)inst.items.size()) {
+            why = "invalid item index in fractional solution";
+            return false;
+        }
+        if (seen[(size_t)selection.itemIndex]) {
+            why = "duplicate item in fractional solution";
+            return false;
+        }
+        if (!(selection.fraction > 0 && selection.fraction <= 1)) {
+            why = "fraction must be in (0, 1]";
+            return false;
+        }
+        seen[(size_t)selection.itemIndex] = true;
+        const Item& item = inst.items[(size_t)selection.itemIndex];
+        weight += (long double)item.weight * selection.fraction;
+        value += (long double)item.value * selection.fraction;
+    }
+    long double weightTolerance = max(1.0e-9L, (long double)inst.W * 1.0e-12L);
+    long double valueTolerance = max(1.0e-9L, fabsl(r.value) * 1.0e-12L);
+    if (weight > (long double)inst.W + weightTolerance) {
+        why = "fractional solution exceeds capacity";
+        return false;
+    }
+    if (fabsl(value - r.value) > valueTolerance) {
+        why = "fractional item values do not match reported value";
+        return false;
+    }
+    return true;
+}
+
+static FractionalResult runFractionalOne(const Instance& inst, FractionalStrategy strategy,
+                                         const Config& cfg) {
+    FractionalResult result;
+    vector<double> times;
+    int attempts = 0;
+    for (int rep = 0; rep < cfg.repeats; rep++) {
+        attempts++;
+        Run run;
+        run.progress = cfg.progress;
+        run.t0 = run.lastTick = chrono::steady_clock::now();
+        run.deadline = run.t0 + chrono::duration_cast<chrono::steady_clock::duration>(
+                                     chrono::duration<double>(cfg.timeoutSec));
+        FractionalResult current;
+        try {
+            current = fractionalGreedy(inst, strategy, run);
+            if (current.status == ST_OK) {
+                string why;
+                if (!verifyFractionalSelections(inst, current, why)) {
+                    current.status = ST_ERROR;
+                    current.note = why;
+                }
+            }
+        } catch (const bad_alloc&) {
+            static const char* names[FRACTIONAL_STRATEGY_COUNT] = {
+                "fractional-value", "fractional-weight", "fractional-ratio"
+            };
+            current.algo = names[strategy];
+            current.status = ST_OOM;
+            current.note = "allocation failed";
+        }
+        if (current.status != ST_OK) {
+            result = current;
+            break;
+        }
+        times.push_back(run.elapsedUs());
+        result = current;
+    }
+    result.runs = attempts;
+    if (!times.empty()) {
+        double sum = 0;
+        for (double time : times) sum += time;
+        result.avgUs = sum / times.size();
+    }
+    return result;
+}
+
 // Route a menu or batch selection to its separately compiled solver.
 static Result executeAlgorithm(AlgorithmId id, const Instance& inst, Run& run) {
     switch (id) {
@@ -691,6 +778,12 @@ struct Row {
     Result res[ALGO_COUNT];
 };
 
+struct FractionalRow {
+    string instance;
+    ll n = 0, W = 0;
+    FractionalResult res[FRACTIONAL_STRATEGY_COUNT];
+};
+
 static bool ran(const Result& r) { return !r.algo.empty(); }
 
 static string csvItemField(const vector<int>& sel) {
@@ -706,6 +799,180 @@ static string csvField(const string& field) {
         escaped += ch;
     }
     return escaped + "\"";
+}
+
+static string fractionalValueText(long double value) {
+    ostringstream out;
+    out << fixed << setprecision(6) << value;
+    return out.str();
+}
+
+static string fractionalSelectionsField(const FractionalResult& result) {
+    ostringstream out;
+    for (size_t i = 0; i < result.selections.size(); i++) {
+        const FractionalSelection& selection = result.selections[i];
+        if (i) out << ";";
+        out << selection.itemIndex << ":" << fixed << setprecision(6)
+            << selection.fraction;
+    }
+    return csvField(out.str());
+}
+
+static void printFractionalComparison(const Instance& inst,
+                                      const FractionalResult results[FRACTIONAL_STRATEGY_COUNT]) {
+    printf("\n%s (fractional, n=%lld, W=%lld)\n",
+           boldTxt(inst.name).c_str(), (ll)inst.items.size(), inst.W);
+    printf("%-20s %-14s %14s %11s %11s\n",
+           "strategy", "status", "value", "time", "memory");
+    printf("%s\n", string(75, '-').c_str());
+    for (int i = 0; i < FRACTIONAL_STRATEGY_COUNT; i++) {
+        const FractionalResult& result = results[i];
+        string value = result.status == ST_OK
+            ? padL(fractionalValueText(result.value), 14) : padL("-", 14);
+        string time = result.status == ST_OK ? padL(fmtTime(result.avgUs), 11) : padL("-", 11);
+        string memory = result.status == ST_OK
+            ? padL(fmtBytes(result.memBytes), 11) : padL("-", 11);
+        printf("%-20s %s %s %s %s\n", pad(result.algo, 20).c_str(),
+               pad(paintStatus(result.status), 14).c_str(), value.c_str(),
+               time.c_str(), memory.c_str());
+        if (result.status != ST_OK && !result.note.empty())
+            printf("  %s\n", dimTxt("-> " + result.note).c_str());
+    }
+    for (int i = 0; i < FRACTIONAL_STRATEGY_COUNT; i++) {
+        const FractionalResult& result = results[i];
+        if (result.status != ST_OK) continue;
+        printf("  %-20s ", result.algo.c_str());
+        if (result.selections.empty()) printf("none");
+        for (size_t j = 0; j < result.selections.size(); j++) {
+            const FractionalSelection& selection = result.selections[j];
+            printf("%d:%.6Lf%s", selection.itemIndex, selection.fraction,
+                   j + 1 < result.selections.size() ? ";" : "");
+        }
+        printf("\n");
+    }
+}
+
+static bool writeFractionalReports(const vector<FractionalRow>& rows,
+                                   const string& csvPath) {
+    ofstream csv(csvPath);
+    if (!csv) {
+        printf("%s\n", red("cannot write " + csvPath).c_str());
+        return false;
+    }
+    csv << "instance,n,W,algorithm,status,value,items_fractions,runs,avg_time_us,nodes,mem_bytes,note\n";
+    for (const FractionalRow& row : rows) {
+        for (int i = 0; i < FRACTIONAL_STRATEGY_COUNT; i++) {
+            const FractionalResult& result = row.res[i];
+            if (result.algo.empty()) continue;
+            csv << csvField(row.instance) << "," << row.n << "," << row.W << ","
+                << result.algo << "," << statusStr(result.status) << ",";
+            if (result.status == ST_OK) csv << fractionalValueText(result.value);
+            csv << ",";
+            csv << (result.status == ST_OK ? fractionalSelectionsField(result) : "\"\"");
+            csv << "," << result.runs << ",";
+            if (result.status == ST_OK)
+                csv << fixed << setprecision(3) << result.avgUs;
+            csv << "," << result.nodes << "," << result.memBytes << ","
+                << csvField(result.note) << "\n";
+        }
+    }
+    if (!csv) {
+        printf("%s\n", red("failed while writing " + csvPath).c_str());
+        return false;
+    }
+    printf("fractional results written to %s\n", boldTxt(csvPath).c_str());
+
+    fs::path textPath(csvPath);
+    textPath.replace_extension(".txt");
+    ofstream text(textPath);
+    if (!text) {
+        printf("%s\n", red("cannot write " + textPath.string()).c_str());
+        return false;
+    }
+    text << "instance\tn\tW\talgorithm\tstatus\tvalue\titems_fractions\truns\tavg_time_us\tnodes\tmem_bytes\tnote\n";
+    for (const FractionalRow& row : rows) {
+        for (int i = 0; i < FRACTIONAL_STRATEGY_COUNT; i++) {
+            const FractionalResult& result = row.res[i];
+            if (result.algo.empty()) continue;
+            text << row.instance << '\t' << row.n << '\t' << row.W << '\t'
+                 << result.algo << '\t' << statusStr(result.status) << '\t';
+            if (result.status == ST_OK) text << fractionalValueText(result.value);
+            text << '\t';
+            if (result.status == ST_OK) {
+                for (size_t j = 0; j < result.selections.size(); j++) {
+                    if (j) text << ";";
+                    const FractionalSelection& selection = result.selections[j];
+                    text << selection.itemIndex << ":" << fixed << setprecision(6)
+                         << selection.fraction;
+                }
+            }
+            text << '\t' << result.runs << '\t';
+            if (result.status == ST_OK) text << fixed << setprecision(3) << result.avgUs;
+            text << '\t' << result.nodes << '\t' << result.memBytes << '\t'
+                 << result.note << '\n';
+        }
+    }
+    if (!text) {
+        printf("%s\n", red("failed while writing " + textPath.string()).c_str());
+        return false;
+    }
+    printf("fractional text report written to %s\n", boldTxt(textPath.string()).c_str());
+    return true;
+}
+
+static void printFractionalSummary(const vector<FractionalRow>& rows) {
+    static const char* labels[FRACTIONAL_STRATEGY_COUNT] = {
+        "fractional-value", "fractional-weight", "fractional-ratio"
+    };
+    int common = 0;
+    int ratioWins = 0;
+    long double totals[FRACTIONAL_STRATEGY_COUNT] = {};
+    for (const FractionalRow& row : rows) {
+        bool allSucceeded = true;
+        for (int i = 0; i < FRACTIONAL_STRATEGY_COUNT; i++) {
+            if (row.res[i].status != ST_OK) {
+                allSucceeded = false;
+                break;
+            }
+        }
+        if (!allSucceeded) continue;
+        common++;
+        long double best = row.res[0].value;
+        for (int i = 0; i < FRACTIONAL_STRATEGY_COUNT; i++) {
+            totals[i] += row.res[i].value;
+            if (row.res[i].value > best) best = row.res[i].value;
+        }
+        if (row.res[FRACTIONAL_HIGHEST_RATIO].value >= best - 1.0e-9L)
+            ratioWins++;
+    }
+    printf("\n%s\n", boldTxt("fractional knapsack summary").c_str());
+    printf("instances with all strategies completed: %d\n", common);
+    printf("ratio strategy matched the best heuristic value on %d/%d instances\n",
+           ratioWins, common);
+    for (int i = 0; i < FRACTIONAL_STRATEGY_COUNT; i++) {
+        printf("  %-20s aggregate value: %s\n",
+               labels[i], fractionalValueText(totals[i]).c_str());
+    }
+}
+
+static void runFractionalBatch(const vector<Instance>& instances, const Config& cfg,
+                               vector<FractionalRow>& rows) {
+    for (size_t k = 0; k < instances.size(); k++) {
+        const Instance& inst = instances[k];
+        if (cfg.progress)
+            fprintf(stderr, "\r[fractional %zu/%zu] %s",
+                    k + 1, instances.size(), inst.name.c_str());
+        FractionalRow row;
+        row.instance = inst.name;
+        row.n = (ll)inst.items.size();
+        row.W = inst.W;
+        for (int strategy = 0; strategy < FRACTIONAL_STRATEGY_COUNT; strategy++)
+            row.res[strategy] = runFractionalOne(
+                inst, (FractionalStrategy)strategy, cfg);
+        rows.push_back(row);
+    }
+    if (cfg.progress) fprintf(stderr, "\n");
+    printFractionalSummary(rows);
 }
 
 static string resultCheck(const Result& result, int ref, const Result results[ALGO_COUNT]) {
@@ -983,6 +1250,7 @@ static void menu(Config& cfg) {
     vector<Instance> loaded;
     int current = -1;
     vector<Row> rows;
+    vector<FractionalRow> fractionalRows;
     bool stop = false;
 
     while (!stop) {
@@ -1002,6 +1270,9 @@ static void menu(Config& cfg) {
         printf("  5) generate a random instance (quick tests)\n");
         printf("  6) settings\n");
         printf("  7) export results.csv\n");
+        printf("  8) run fractional strategies on current instance\n");
+        printf("  9) run fractional batch in a folder\n");
+        printf("  10) export fractional results.csv\n");
         printf("  0) quit\n");
         printf("> ");
 
@@ -1101,6 +1372,11 @@ static void menu(Config& cfg) {
             if (list.empty()) { printf("nothing loaded\n"); continue; }
             runBatch(list, cfg, rows);
             writeReports(rows, cfg.csvPath);
+            vector<FractionalRow> batchFractional;
+            runFractionalBatch(list, cfg, batchFractional);
+            fs::path fractionalPath(cfg.csvPath);
+            fractionalPath.replace_filename("fractional_" + fractionalPath.filename().string());
+            writeFractionalReports(batchFractional, fractionalPath.string());
         } else if (choice == 5) {
             ll n = askInt("number of items", 20);
             ll W = askInt("capacity W", 100);
@@ -1135,6 +1411,38 @@ static void menu(Config& cfg) {
             getline(cin, line);
             if (!line.empty()) cfg.csvPath = line;
             writeReports(rows, cfg.csvPath);
+        } else if (choice == 8) {
+            if (current < 0) { printf("load an instance first\n"); continue; }
+            FractionalRow row;
+            row.instance = loaded[current].name;
+            row.n = (ll)loaded[current].items.size();
+            row.W = loaded[current].W;
+            for (int strategy = 0; strategy < FRACTIONAL_STRATEGY_COUNT; strategy++)
+                row.res[strategy] = runFractionalOne(
+                    loaded[current], (FractionalStrategy)strategy, cfg);
+            printFractionalComparison(loaded[current], row.res);
+            fractionalRows.push_back(row);
+        } else if (choice == 9) {
+            printf("dataset or instances folder: ");
+            string path;
+            getline(cin, path);
+            if (path.empty()) continue;
+            vector<Instance> instances;
+            string err;
+            if (!appendInputPath(path, cfg.swapOrder, instances, err)) {
+                printf("%s\n", red(err).c_str());
+                continue;
+            }
+            if (instances.empty()) { printf("nothing loaded\n"); continue; }
+            runFractionalBatch(instances, cfg, fractionalRows);
+            fs::path fractionalPath(cfg.csvPath);
+            fractionalPath.replace_filename("fractional_" + fractionalPath.filename().string());
+            writeFractionalReports(fractionalRows, fractionalPath.string());
+        } else if (choice == 10) {
+            if (fractionalRows.empty()) { printf("no fractional results yet\n"); continue; }
+            fs::path fractionalPath(cfg.csvPath);
+            fractionalPath.replace_filename("fractional_" + fractionalPath.filename().string());
+            writeFractionalReports(fractionalRows, fractionalPath.string());
         } else if (choice == 0) {
             stop = true;
         }
@@ -1142,15 +1450,15 @@ static void menu(Config& cfg) {
 }
 
 static void usage() {
-    printf("0/1 knapsack - exhaustive search vs dynamic programming\n\n");
+    printf("Knapsack - 0/1 and fractional algorithms\n\n");
     printf("  knapsack                     interactive menu\n");
-    printf("  knapsack DATASET_FOLDER      test all paired benchmark CSVs\n");
+    printf("  knapsack DATASET_FOLDER      run 0/1 and fractional benchmarks\n");
     printf("  knapsack instances.csv items.csv  test a paired CSV dataset\n\n");
     printf("options:\n");
     printf("  -t SEC     timeout per algorithm (default 0.1)\n");
     printf("  -r N       repetitions for timing (default 1)\n");
     printf("  --max-exhaustive N  run exhaustive algorithms only up to N items (default 20)\n");
-    printf("  -o FILE    output CSV path; a matching TXT report is also written\n");
+    printf("  -o FILE    0/1 CSV path; fractional output is fractional_<FILE>\n");
     printf("  --swap     read items as \"weight value\" instead of \"value weight\"\n");
     printf("  -p         force the progress line (normally only on a terminal)\n");
     printf("  --no-color disable colors\n");
@@ -1223,5 +1531,12 @@ int main(int argc, char** argv) {
                           to_string(cfg.maxExhaustiveN) + " items").c_str());
     vector<Row> rows;
     runBatch(list, cfg, rows);
-    return writeReports(rows, cfg.csvPath) ? 0 : 1;
+    bool reportsOk = writeReports(rows, cfg.csvPath);
+    vector<FractionalRow> fractionalRows;
+    runFractionalBatch(list, cfg, fractionalRows);
+    fs::path fractionalPath(cfg.csvPath);
+    fractionalPath.replace_filename("fractional_" + fractionalPath.filename().string());
+    bool fractionalReportsOk = writeFractionalReports(
+        fractionalRows, fractionalPath.string());
+    return reportsOk && fractionalReportsOk ? 0 : 1;
 }

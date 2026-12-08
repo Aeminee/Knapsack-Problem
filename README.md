@@ -1,14 +1,12 @@
-# 0/1 Knapsack - Project Part I
+# 0/1 and Fractional Knapsack
 
-Five algorithms for the 0/1 Knapsack Problem, all returning the optimal value
-and the selected item indices, with a menu-driven terminal program for timing,
-comparison and CSV export.
-
-Part 2 (Fractional Knapsack, greedy strategies) is not included yet.
+Five exact algorithms for 0/1 Knapsack and three greedy strategies for
+Fractional Knapsack. The terminal program supports comparisons, timing, and
+CSV/TXT reports.
 
 ## Build
 
-    g++ -O2 -std=c++17 -o knapsack main.cpp knapsack_support.cpp dfs_rec.cpp dfs_iter.cpp bfs.cpp dp_top_down.cpp dp_bottom_up.cpp
+    g++ -O2 -std=c++17 -o knapsack main.cpp knapsack_support.cpp dfs_rec.cpp dfs_iter.cpp bfs.cpp dp_top_down.cpp dp_bottom_up.cpp fractional_knapsack.cpp
 
 Each algorithm lives in its own source file. `knapsack_algorithms.h` declares the
 solver functions, while `knapsack_types.h` contains the shared input, run, and
@@ -40,7 +38,9 @@ stays clean. OK = green, TIMEOUT = yellow, OUT OF MEMORY / MISMATCH = red.
 For the supplied benchmark collection, pass its root folder. The program
 searches nested folders for matching `instances_*.csv` and `items_*.csv` files,
 joins them by `instance_id`, runs the five Part I algorithms, and writes both a
-CSV data table and a tab-separated TXT report:
+CSV data table and a tab-separated TXT report. It also runs the three
+Fractional Knapsack strategies and writes `fractional_<output-name>.csv` and a
+matching TXT report:
 
     ./knapsack "C:/path/to/knapsack_dataset_students" -o results.csv
 
@@ -54,8 +54,9 @@ the items file. Item indices determine item order; profit is used as value by
 default. `--swap` reverses the value/weight mapping.
 
 In the interactive menu, choose `4` and enter the dataset root folder to run
-the whole benchmark. Choose `1` to load one instance CSV; the program then
-prompts for its matching items CSV.
+both parts of the benchmark. Choose `8` to compare fractional strategies on the
+current instance, or `9` to run a fractional-only folder batch.
+Choose `10` to export fractional results collected from the menu.
 
 The default batch settings favor a fast full-dataset pass: one run per
 algorithm, a 0.1-second limit per run, and exhaustive search only up to 20
@@ -189,9 +190,24 @@ Notes you will likely be asked about:
 - The timeout is checked every 65536 nodes/rows inside every algorithm, so
   a run never hangs; a timed-out run reports TIMEOUT with no value.
 
+## Fractional Knapsack strategies
+
+- **fractional-value** sorts by value descending.
+- **fractional-weight** sorts by weight ascending.
+- **fractional-ratio** sorts by value/weight descending; this strategy is
+  optimal for Fractional Knapsack.
+
+Each result reports its total value and selected items as `index:fraction`
+(0-based item indices). Values and fractions are written with six decimal
+places. The first two strategies are heuristics and are not guaranteed optimal.
+All three sort the items, so their worst-case time is O(n log n); they use
+O(n) auxiliary memory for the sorted order and selected-item list.
+
 ## Files
 
-    main.cpp             the whole program (single file on purpose)
+    main.cpp             input, menu, benchmarking, and reporting
+    fractional_knapsack.cpp / .h  fractional greedy strategies and result types
+    knapsack_types.h     shared input, run, and result types
     example.txt          tiny hand-checkable instance (optimum 220)
     demo/                generated instances n=15..27 + a huge-W one
     sample_output.txt    a real captured session (batch + menu + progress)
